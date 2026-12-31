@@ -5,6 +5,10 @@ on:
     branches: 
       - master
 
+concurrency:
+  group: api-v2-deploy-production
+  cancel-in-progress: false
+
 jobs:
   push_to_registry:
     name: Push Docker image to Docker Hub
@@ -28,6 +32,9 @@ jobs:
         uses: docker/metadata-action@9ec57ed1fcdbf14dcef7dfbe97b2010124a938b7
         with:
           images: wfelipe2011/tpe-prod
+          tags: |
+            type=ref,event=branch
+            type=sha,format=long,prefix=sha-
 
       - name: Build and push Docker image
         id: push
@@ -46,4 +53,28 @@ jobs:
       #     subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME}}   
       #     subject-digest: ${{ steps.push.outputs.digest }}   
       #     push-to-registry: true
+
+  deploy:
+    name: Deploy produção no Portainer
+    needs: push_to_registry
+    if: ${{ vars.PORTAINER_PRODUCTION_DEPLOY_ENABLED == 'true' }}
+    runs-on: [self-hosted, linux, tpe-portainer]
+    environment: production
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: Solicitar atualização do serviço Swarm
+        shell: bash
+        env:
+          PORTAINER_WEBHOOK_URL: ${{ secrets.PORTAINER_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+          : "${PORTAINER_WEBHOOK_URL:?Configure o secret PORTAINER_WEBHOOK_URL no ambiente production}"
+          status="$(printf 'url = "%s?tag=sha-%s"\n' "$PORTAINER_WEBHOOK_URL" "$GITHUB_SHA" |
+            curl --config - --request POST --silent --show-error --max-time 120 \
+              --output /dev/null --write-out '%{http_code}')"
+          case "$status" in
+            2[0-9][0-9]) printf 'Portainer aceitou a solicitação de atualização (HTTP %s).\n' "$status" ;;
+            *) printf 'Falha ao solicitar atualização ao Portainer (HTTP %s).\n' "$status" >&2; exit 1 ;;
+          esac
       
