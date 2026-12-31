@@ -65,8 +65,16 @@ function buildModel(opts: {
   unassigned: [string, string][];
   /** ponto -> participantes escalados */
   assignments: { pointId: string; participants: [string, string][] }[];
+  /** ids com falta OPEN nesta designação */
+  openIncidents?: string[];
+  /** ids com falta OPEN em OUTRA designação */
+  otherIncidents?: string[];
 }) {
   const phone = (id: string) => `5511${id.slice(1).padStart(8, '0')}`;
+  const incidentsFor = (id: string) => [
+    ...(opts.openIncidents?.includes(id) ? [{ id: `inc-${id}`, designationId: ID.A, reason: 'Férias', status: 'OPEN' }] : []),
+    ...(opts.otherIncidents?.includes(id) ? [{ id: `inc-other-${id}`, designationId: '99999999-9999-4999-8999-999999999999', reason: 'Outra semana', status: 'OPEN' }] : []),
+  ];
   return {
     id: ID.A,
     groupId: ID.B,
@@ -96,7 +104,7 @@ function buildModel(opts: {
           phone: phone(id),
           profilePhoto: null,
           sex: 'MALE',
-          incidentParticipant: [],
+          incidentParticipant: incidentsFor(id),
         },
       })),
     },
@@ -119,7 +127,7 @@ function buildModel(opts: {
           phone: phone(id),
           profilePhoto: null,
           sex: 'MALE',
-          incidentParticipant: [],
+          incidentParticipant: incidentsFor(id),
           // o cargo do escalado vem de participants_group do grupo da designação
           participantsGroup: [{ groupId: ID.B, profile: role }],
         },
@@ -340,13 +348,149 @@ run(async () => {
       },
     ],
   });
-  const { service, dispatched, ops } = makeHarness(model);
+  const { service, dispatched, ops, shortened } = makeHarness(model);
   await service.send(ID.A, {});
   check(
-    'sem capitão e sem whatsappId: não despacha, mas ainda envia a designação',
-    dispatched.length === 0 && ops.some((o) => o.name === 'designations.update'),
-    JSON.stringify(dispatched),
+    'sem capitão e sem whatsappId: não despacha, mas cria os 2 links e envia a designação',
+    dispatched.length === 0 && shortened.length === 2 && ops.some((o) => o.name === 'designations.update'),
+    `dispatched=${dispatched.length} shortened=${shortened.length}`,
   );
+});
+
+// ----------------------------------------------------------------------------------------
+// divergências intencionais da legacy — capitão ausente (incidente Mercadão Campolim 30/12/2026)
+// ----------------------------------------------------------------------------------------
+
+console.log('\ndivergências intencionais da legacy — capitão ausente\n');
+
+run(async () => {
+  // Reprodução exata do incidente: sem whatsappId, único capitão com falta OPEN,
+  // 2 participantes escalados nos pontos.
+  const model = buildModel({
+    whatsappId: null,
+    unassigned: [[P(1), 'CAPTAIN']],
+    openIncidents: [P(1)],
+    assignments: [
+      {
+        pointId: 'pt1',
+        participants: [
+          [P(2), 'PARTICIPANT'],
+          [P(3), 'PARTICIPANT'],
+        ],
+      },
+    ],
+  });
+  const { service, dispatched, shortened, ops } = makeHarness(model);
+  await service.send(ID.A, {});
+  const upd = ops.find((o) => o.name === 'designations.update')?.args.data;
+  check(
+    'sem whatsappId e único capitão com falta OPEN: avisa capitão, cria 2 links e vai para IN_PROGRESS',
+    dispatched.length === 1 && dispatched[0].phone === '551100000001' && shortened.length === 2 && upd?.status === DesignationStatus.IN_PROGRESS,
+    `dispatched=${JSON.stringify(dispatched.map((d) => d.phone))} shortened=${shortened.length} status=${upd?.status}`,
+  );
+});
+
+run(async () => {
+  const model = buildModel({
+    whatsappId: null,
+    unassigned: [
+      [P(1), 'CAPTAIN'],
+      [P(2), 'CAPTAIN'],
+    ],
+    openIncidents: [P(2)],
+    assignments: [],
+  });
+  const { service, dispatched } = makeHarness(model);
+  await service.send(ID.A, {});
+  check('sem whatsappId: capitão presente + capitão com falta OPEN -> ambos recebem', dispatched.length === 2, JSON.stringify(dispatched.map((d) => d.phone)));
+});
+
+run(async () => {
+  const model = buildModel({
+    whatsappId: null,
+    unassigned: [[P(1), 'ASSISTANT_CAPTAIN']],
+    assignments: [],
+  });
+  const { service, dispatched, shortened } = makeHarness(model);
+  await service.send(ID.A, {});
+  check(
+    'sem whatsappId, sem capitão e com assistente: mantém comportamento atual (não despacha, mas cria os 2 links)',
+    dispatched.length === 0 && shortened.length === 2,
+    `dispatched=${dispatched.length} shortened=${shortened.length}`,
+  );
+});
+
+run(async () => {
+  const model = buildModel({
+    whatsappId: '120363426350376473-group',
+    unassigned: [[P(1), 'CAPTAIN']],
+    openIncidents: [P(1)],
+    assignments: [],
+  });
+  const { service, dispatched, shortened } = makeHarness(model);
+  await service.send(ID.A, {});
+  check(
+    'com whatsappId e capitão com falta OPEN: avisa só o grupo e cria 2 links',
+    dispatched.length === 1 && dispatched[0].phone === '120363426350376473-group' && shortened.length === 2,
+    `dispatched=${JSON.stringify(dispatched.map((d) => d.phone))} shortened=${shortened.length}`,
+  );
+});
+
+run(async () => {
+  const model = buildModel({
+    whatsappId: null,
+    unassigned: [[P(1), 'CAPTAIN']],
+    openIncidents: [P(1)],
+    assignments: [
+      {
+        pointId: 'pt1',
+        participants: [[P(1), 'CAPTAIN']],
+      },
+    ],
+  });
+  const { service, dispatched } = makeHarness(model);
+  await service.send(ID.A, {});
+  check('capitão com falta OPEN em unassigned e assignments: telefone único (1 despacho)', dispatched.length === 1, JSON.stringify(dispatched.map((d) => d.phone)));
+});
+
+run(async () => {
+  const model = buildModel({
+    whatsappId: null,
+    unassigned: [[P(1), 'CAPTAIN']],
+    otherIncidents: [P(1)],
+    assignments: [],
+  });
+  const { service, dispatched, shortened } = makeHarness(model);
+  await service.send(ID.A, {});
+  check(
+    'falta OPEN do capitão em OUTRA designação: tratado normalmente (1 despacho e 2 links)',
+    dispatched.length === 1 && dispatched[0].phone === '551100000001' && shortened.length === 2,
+    `dispatched=${JSON.stringify(dispatched.map((d) => d.phone))} shortened=${shortened.length}`,
+  );
+});
+
+run(async () => {
+  const model = buildModel({ status: DesignationStatus.IN_PROGRESS, unassigned: [], assignments: [{ pointId: 'pt1', participants: [[P(1), 'PARTICIPANT']] }] });
+  const { service, shortened } = makeHarness(model);
+  let threw = false;
+  try {
+    await service.send(ID.A, {});
+  } catch {
+    threw = true;
+  }
+  check('erro de status (IN_PROGRESS): não cria short_links', threw && shortened.length === 0, `threw=${threw} shortened=${shortened.length}`);
+});
+
+run(async () => {
+  const model = buildModel({ status: DesignationStatus.CANCELLED, unassigned: [], assignments: [{ pointId: 'pt1', participants: [[P(1), 'PARTICIPANT']] }] });
+  const { service, shortened } = makeHarness(model);
+  let threw = false;
+  try {
+    await service.send(ID.A, {});
+  } catch {
+    threw = true;
+  }
+  check('erro de status (CANCELLED): não cria short_links', threw && shortened.length === 0, `threw=${threw} shortened=${shortened.length}`);
 });
 
 // ----------------------------------------------------------------------------------------
