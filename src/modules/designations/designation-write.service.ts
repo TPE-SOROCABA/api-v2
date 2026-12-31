@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { DesignationStatus, GroupStatus, GroupType, ParticipantGroupProfile, Prisma } from '@prisma/client';
 
 import { PrismaService } from 'src/infra/prisma/prisma.service';
+import { TransactionLogger } from 'src/infra/transaction.logger';
 import { MessageGeneratorService, MessageType } from 'src/shared/message-generator.service';
 import { ShortLinkService } from 'src/shared/short-link.service';
 import { GroupSendService } from 'src/shared/group-send.service';
@@ -51,6 +52,8 @@ const DESIGNATION_STATUS_PT_BR: Record<DesignationStatus, string> = {
  */
 @Injectable()
 export class DesignationWriteService {
+  private readonly logger = new TransactionLogger(DesignationWriteService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly sqs: SqsDispatcherService,
@@ -445,19 +448,26 @@ export class DesignationWriteService {
       throw new BadRequestException(`Designação não pode ser enviada, pois está ${DESIGNATION_STATUS_PT_BR[designation.status]}`);
     }
 
-    // "sem destinatário" não é erro: a legacy simplesmente não avisa ninguém e
-    // ainda assim marca a designação como enviada.
+    // Os links são criados SEMPRE, mesmo sem destinatário: o cron da legacy
+    // (TransactionDesignationInProgress) procura o short_link `public/start/<id>`
+    // para avisar sobre as justificativas no encerramento. Sem ele, o aviso é cancelado.
+    // (Divergência intencional da legacy — incidente Mercadão Campolim 30/12/2026.)
+    const frontendUrl = process.env.FRONTEND_URL || 'https://app.tpedigital.com.br';
+    const apiUrl = process.env.API_URL || 'https://api.tpedigital.com.br/dev';
+
+    // O link "MINHA" continua apontando para a legacy (`/public/start/:id`).
+    const generalLink = await this.shortLinks.shorten(`${frontendUrl}/designacao/${designation.id}`);
+    const myLink = await this.shortLinks.shorten(`${apiUrl}/public/start/${designation.id}`);
+
+    // "sem destinatário" continua não sendo erro (a designação é enviada mesmo assim),
+    // mas agora fica registrado no log.
     // Envio desligado para o grupo (ex.: Zoológico): nada é enviado, mas a designação segue normalmente.
     const sendEnabled = await this.isGroupSendEnabled(designation.group);
     const recipients = sendEnabled ? this.recipientsOf(view) : [];
+    if (sendEnabled && recipients.length === 0) {
+      this.logger.warn(`Designação ${designation.id} (${designation.group.name}) enviada sem destinatário de WhatsApp: grupo sem whatsappId e sem capitão com telefone`);
+    }
     if (recipients.length > 0) {
-      const frontendUrl = process.env.FRONTEND_URL || 'https://app.tpedigital.com.br';
-      const apiUrl = process.env.API_URL || 'https://api.tpedigital.com.br/dev';
-
-      // O link "MINHA" continua apontando para a legacy (`/public/start/:id`).
-      const generalLink = await this.shortLinks.shorten(`${frontendUrl}/designacao/${designation.id}`);
-      const myLink = await this.shortLinks.shorten(`${apiUrl}/public/start/${designation.id}`);
-
       const message = this.messages.generate(MessageType.INVITATION_GROUP_TEXT, {
         recipientName: 'Equipe',
         details: `${WEEKDAY_PT_BR[designation.group.configWeekday]}, das *${designation.group.configStartHour} às ${designation.group.configEndHour}*`,
@@ -518,8 +528,11 @@ export class DesignationWriteService {
   private recipientsOf(view: DesignationView): string[] {
     if (view.group.whatsappId) return [view.group.whatsappId];
 
+    // Inclui `incidents`: o capitão com falta aberta (férias, por exemplo) ainda é
+    // quem repassa o link ao grupo. Sem isso, um grupo sem whatsappId cujo único
+    // capitão está ausente ficava sem destinatário.
     const isCaptain = (p: DesignationViewParticipant) => p.profile === ParticipantGroupProfile.CAPTAIN;
-    const everyone = [...view.participants, ...view.assignments.flatMap((a) => a.participants)];
+    const everyone = [...view.participants, ...view.assignments.flatMap((a) => a.participants), ...view.incidents];
     return [
       ...new Set(
         everyone
